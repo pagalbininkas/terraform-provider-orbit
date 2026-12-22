@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,31 +167,72 @@ func Status(err error) int {
 // top-level extension members.
 type errorBody struct {
 	Error struct {
-		Code      string       `json:"code"`
-		Message   string       `json:"message"`
-		RequestID string       `json:"request_id"`
-		Details   errorDetails `json:"details"`
-	} `json:"error"`
+		Code, Message, RequestID string
+		Details                  errorDetails
+	}
 
-	Title     string `json:"title"`
-	Detail    string `json:"detail"`
-	Code      string `json:"code"`
-	RequestID string `json:"request_id"`
-	Errors    []struct {
-		FieldError
-		// Detail and Pointer are the member names of RFC 9457's example.
-		Detail  string `json:"detail"`
-		Pointer string `json:"pointer"`
-	} `json:"errors"`
+	Title, Detail, Code, RequestID string
+	Errors                         []problemError
 	errorDetails
 }
 
+type problemError struct {
+	FieldError
+	// Detail and Pointer are the member names of RFC 9457's example.
+	Detail  string `json:"detail"`
+	Pointer string `json:"pointer"`
+}
+
 type errorDetails struct {
-	Fields            []FieldError `json:"fields"`
-	Position          *int         `json:"position"`
-	Expressions       []ExprIssue  `json:"expressions"`
-	CurrentETag       string       `json:"current_etag"`
-	RetryAfterSeconds int          `json:"retry_after_seconds"`
+	Fields            []FieldError
+	Position          *int
+	Expressions       []ExprIssue
+	CurrentETag       string
+	RetryAfterSeconds int
+}
+
+type members map[string]json.RawMessage
+
+// member returns the named member as a T, or the zero T when it is absent or
+// of another type, so that one unexpected member never hides the others.
+func member[T any](m members, name string) T {
+	var v, zero T
+	if json.Unmarshal(m[name], &v) != nil {
+		return zero
+	}
+	return v
+}
+
+func decodeDetails(m members) errorDetails {
+	return errorDetails{
+		Fields:            member[[]FieldError](m, "fields"),
+		Position:          member[*int](m, "position"),
+		Expressions:       member[[]ExprIssue](m, "expressions"),
+		CurrentETag:       member[string](m, "current_etag"),
+		RetryAfterSeconds: member[int](m, "retry_after_seconds"),
+	}
+}
+
+// decodeErrorBody reads each member on its own. A body that is not a JSON
+// object yields the zero errorBody.
+func decodeErrorBody(data []byte) errorBody {
+	var b errorBody
+	var top members
+	if json.Unmarshal(data, &top) != nil {
+		return b
+	}
+	env := member[members](top, "error")
+	b.Error.Code = member[string](env, "code")
+	b.Error.Message = member[string](env, "message")
+	b.Error.RequestID = member[string](env, "request_id")
+	b.Error.Details = decodeDetails(member[members](env, "details"))
+	b.Title = member[string](top, "title")
+	b.Detail = member[string](top, "detail")
+	b.Code = member[string](top, "code")
+	b.RequestID = member[string](top, "request_id")
+	b.Errors = member[[]problemError](top, "errors")
+	b.errorDetails = decodeDetails(top)
+	return b
 }
 
 // problemFields converts the "errors" member of a problem document. A field
@@ -217,17 +259,24 @@ func (b *errorBody) problemFields() []FieldError {
 }
 
 // apiError builds the Error of a non-2xx response from either error format.
-// A body in neither format leaves the HTTP status text as the message.
+// Without a message in either format it is the HTTP status text.
 func (c *Client) apiError(status int, header http.Header, data []byte) *Error {
 	e := &Error{Status: status, Message: http.StatusText(status), Position: -1}
-	var b errorBody
-	if json.Unmarshal(data, &b) != nil {
-		return e
+	if e.Message == "" {
+		e.Message = "unexpected response"
+	}
+	b := decodeErrorBody(data)
+	envelope := func() errorDetails {
+		e.Code, e.RequestID = b.Error.Code, b.Error.RequestID
+		if b.Error.Message != "" {
+			e.Message = b.Error.Message
+		}
+		return b.Error.Details
 	}
 	var d errorDetails
 	switch {
 	case b.Error.Message != "":
-		e.Code, e.Message, e.RequestID, d = b.Error.Code, b.Error.Message, b.Error.RequestID, b.Error.Details
+		d = envelope()
 	case b.Code != "" || b.Detail != "" || b.Title != "":
 		e.Code, e.RequestID, d = b.Code, b.RequestID, b.errorDetails
 		d.Fields = b.problemFields()
@@ -240,14 +289,23 @@ func (c *Client) apiError(status int, header http.Header, data []byte) *Error {
 		if e.RequestID == "" {
 			e.RequestID = header.Get("X-Request-Id")
 		}
-		if d.RetryAfterSeconds == 0 {
-			d.RetryAfterSeconds, _ = strconv.Atoi(header.Get("Retry-After"))
+		if d.RetryAfterSeconds <= 0 {
+			if n, err := strconv.Atoi(header.Get("Retry-After")); err == nil {
+				d.RetryAfterSeconds = n
+			}
 		}
+	case b.Error.Code != "":
+		d = envelope()
 	default:
 		return e
 	}
 	e.Message = c.Redact(e.Message)
-	e.Fields = d.Fields
+	// An entry that names no field and says nothing would replace the message
+	// with an empty one.
+	e.Fields = slices.DeleteFunc(d.Fields, func(f FieldError) bool { return f.Field == "" && f.Message == "" })
+	if len(e.Fields) == 0 {
+		e.Fields = nil
+	}
 	for i := range e.Fields {
 		e.Fields[i].Message = c.Redact(e.Fields[i].Message)
 	}
@@ -258,7 +316,7 @@ func (c *Client) apiError(status int, header http.Header, data []byte) *Error {
 	if d.Position != nil {
 		e.Position = *d.Position
 	}
-	e.CurrentETag, e.RetryAfterSeconds = d.CurrentETag, d.RetryAfterSeconds
+	e.CurrentETag, e.RetryAfterSeconds = d.CurrentETag, max(d.RetryAfterSeconds, 0)
 	return e
 }
 
