@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,6 +105,60 @@ func TestFilterErrorPosition(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.Code != "invalid_filter" || e.Position != 4 || !strings.Contains(e.Error(), "at position 4") {
 		t.Fatalf("%#v", err)
+	}
+}
+
+func TestBothErrorFormats(t *testing.T) {
+	secret := "orb_abcdef123456"
+	full := Error{Status: 422, Code: "invalid_expression", Message: "bad [redacted]", RequestID: "req_3", Position: 4,
+		Fields:      []FieldError{{Field: "name", Location: "body.name", Message: "taken [redacted]"}},
+		Expressions: []ExprIssue{{Field: "when", Position: 4, Line: 1, Column: 5, Message: "unknown orb_[redacted]"}},
+		CurrentETag: `"r9"`, RetryAfterSeconds: 30}
+	fill := strings.NewReplacer("TOKEN", testToken, "SECRET", secret).Replace
+	const expr = `"expressions":[{"field":"when","position":4,"line":1,"column":5,"message":"unknown SECRET"}]`
+	const rest = `"position":4,"current_etag":"\"r9\"","retry_after_seconds":30,` + expr
+
+	tests := []struct {
+		name    string
+		status  int
+		headers map[string]string
+		body    string
+		want    Error
+	}{
+		{name: "envelope", status: 422, want: full,
+			body: `{"error":{"code":"invalid_expression","message":"bad TOKEN","request_id":"req_3",
+				"details":{"fields":[{"field":"name","location":"body.name","message":"taken TOKEN"}],` + rest + `}}}`},
+		{name: "problem", status: 422, want: full,
+			headers: map[string]string{"Content-Type": "application/problem+json", "X-Request-Id": "other", "Retry-After": "99"},
+			body: `{"type":"about:blank","title":"Unprocessable Entity","status":422,"detail":"bad TOKEN",
+				"code":"invalid_expression","request_id":"req_3","errors":[{"field":"body.name","message":"taken TOKEN"}],` + rest + `}`},
+		{name: "problem with request id and delay in headers only", status: 429,
+			headers: map[string]string{"X-Request-Id": "req_4", "Retry-After": "7"},
+			body:    `{"title":"Too Many Requests","status":429,"code":"rate_limited"}`,
+			want:    Error{Status: 429, Code: "rate_limited", Message: "Too Many Requests", RequestID: "req_4", RetryAfterSeconds: 7, Position: -1}},
+		{name: "problem with RFC 9457 error entries", status: 422,
+			body: `{"detail":"invalid","errors":[{"detail":"must be positive","pointer":"#/age"}]}`,
+			want: Error{Status: 422, Message: "invalid", Position: -1, Fields: []FieldError{{Field: "age", Message: "must be positive"}}}},
+		{name: "neither format", status: 502, body: `<html>bad gateway</html>`,
+			want: Error{Status: 502, Message: "Bad Gateway", Position: -1}},
+		{name: "unrelated JSON", status: 404, body: `{"ok":false}`,
+			want: Error{Status: 404, Message: "Not Found", Position: -1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tt.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, fill(tt.body))
+			})
+			err := c.Do(context.Background(), http.MethodPost, "/views", nil, nil, 0)
+			var e *Error
+			if !errors.As(err, &e) || !reflect.DeepEqual(*e, tt.want) {
+				t.Fatalf("got %#v\nwant %#v", err, tt.want)
+			}
+		})
 	}
 }
 

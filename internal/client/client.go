@@ -1,7 +1,8 @@
 // Package client is a small HTTP client for the Orbit API (/api/v1). It
 // never logs request or response bodies or header values, and errors carry
-// only the server's error envelope (code, message, request id, field
-// locations and filter positions), never submitted values.
+// only what the server's error body says (code, message, request id, field
+// locations, filter positions, the current ETag and the retry delay), never
+// submitted values.
 package client
 
 import (
@@ -111,6 +112,10 @@ type Error struct {
 	// Expressions lists Pulse rule expressions that do not compile (code
 	// invalid_expression).
 	Expressions []ExprIssue
+	// CurrentETag is the object's ETag after a stale If-Match (412), or "".
+	CurrentETag string
+	// RetryAfterSeconds is how long to wait before trying again (429), or 0.
+	RetryAfterSeconds int
 }
 
 func (e *Error) Error() string {
@@ -154,18 +159,107 @@ func Status(err error) int {
 	return 0
 }
 
-// envelope mirrors {"error":{"code","message","request_id","details"}}.
-type envelope struct {
+// errorBody covers both error formats Orbit answers with: its own envelope
+// {"error":{"code","message","request_id","details":{...}}} and an RFC 9457
+// problem document (application/problem+json), where the envelope's message
+// is "detail", its field problems are "errors" and the other details are
+// top-level extension members.
+type errorBody struct {
 	Error struct {
-		Code      string `json:"code"`
-		Message   string `json:"message"`
-		RequestID string `json:"request_id"`
-		Details   struct {
-			Fields      []FieldError `json:"fields"`
-			Position    *int         `json:"position"`
-			Expressions []ExprIssue  `json:"expressions"`
-		} `json:"details"`
+		Code      string       `json:"code"`
+		Message   string       `json:"message"`
+		RequestID string       `json:"request_id"`
+		Details   errorDetails `json:"details"`
 	} `json:"error"`
+
+	Title     string `json:"title"`
+	Detail    string `json:"detail"`
+	Code      string `json:"code"`
+	RequestID string `json:"request_id"`
+	Errors    []struct {
+		FieldError
+		// Detail and Pointer are the member names of RFC 9457's example.
+		Detail  string `json:"detail"`
+		Pointer string `json:"pointer"`
+	} `json:"errors"`
+	errorDetails
+}
+
+type errorDetails struct {
+	Fields            []FieldError `json:"fields"`
+	Position          *int         `json:"position"`
+	Expressions       []ExprIssue  `json:"expressions"`
+	CurrentETag       string       `json:"current_etag"`
+	RetryAfterSeconds int          `json:"retry_after_seconds"`
+}
+
+// problemFields converts the "errors" member of a problem document. A field
+// named by its location ("body.name") is split into the envelope's field
+// ("name") and location.
+func (b *errorBody) problemFields() []FieldError {
+	var out []FieldError
+	for _, p := range b.Errors {
+		f := p.FieldError
+		if f.Field == "" {
+			f.Field = strings.TrimPrefix(p.Pointer, "#/")
+		}
+		if f.Message == "" {
+			f.Message = p.Detail
+		}
+		for _, prefix := range []string{"body.", "query.", "path.", "header."} {
+			if name, ok := strings.CutPrefix(f.Field, prefix); ok && f.Location == "" {
+				f.Field, f.Location = name, f.Field
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// apiError builds the Error of a non-2xx response from either error format.
+// A body in neither format leaves the HTTP status text as the message.
+func (c *Client) apiError(status int, header http.Header, data []byte) *Error {
+	e := &Error{Status: status, Message: http.StatusText(status), Position: -1}
+	var b errorBody
+	if json.Unmarshal(data, &b) != nil {
+		return e
+	}
+	var d errorDetails
+	switch {
+	case b.Error.Message != "":
+		e.Code, e.Message, e.RequestID, d = b.Error.Code, b.Error.Message, b.Error.RequestID, b.Error.Details
+	case b.Code != "" || b.Detail != "" || b.Title != "":
+		e.Code, e.RequestID, d = b.Code, b.RequestID, b.errorDetails
+		d.Fields = b.problemFields()
+		if b.Detail != "" {
+			e.Message = b.Detail
+		} else if b.Title != "" {
+			e.Message = b.Title
+		}
+		// A problem document need not repeat what the headers say.
+		if e.RequestID == "" {
+			e.RequestID = header.Get("X-Request-Id")
+		}
+		if d.RetryAfterSeconds == 0 {
+			d.RetryAfterSeconds, _ = strconv.Atoi(header.Get("Retry-After"))
+		}
+	default:
+		return e
+	}
+	e.Message = c.Redact(e.Message)
+	e.Fields = d.Fields
+	for i := range e.Fields {
+		e.Fields[i].Message = c.Redact(e.Fields[i].Message)
+	}
+	e.Expressions = d.Expressions
+	for i := range e.Expressions {
+		e.Expressions[i].Message = c.Redact(e.Expressions[i].Message)
+	}
+	if d.Position != nil {
+		e.Position = *d.Position
+	}
+	e.CurrentETag, e.RetryAfterSeconds = d.CurrentETag, d.RetryAfterSeconds
+	return e
 }
 
 // ETag formats an If-Match value for a revision.
@@ -243,22 +337,7 @@ func (c *Client) once(ctx context.Context, method, path string, body []byte, out
 		return method == http.MethodGet, err
 	}
 	if resp.StatusCode >= 300 {
-		e := &Error{Status: resp.StatusCode, Message: http.StatusText(resp.StatusCode), Position: -1}
-		var env envelope
-		if json.Unmarshal(data, &env) == nil && env.Error.Message != "" {
-			e.Code, e.Message, e.RequestID = env.Error.Code, c.Redact(env.Error.Message), env.Error.RequestID
-			e.Fields = env.Error.Details.Fields
-			for i := range e.Fields {
-				e.Fields[i].Message = c.Redact(e.Fields[i].Message)
-			}
-			e.Expressions = env.Error.Details.Expressions
-			for i := range e.Expressions {
-				e.Expressions[i].Message = c.Redact(e.Expressions[i].Message)
-			}
-			if env.Error.Details.Position != nil {
-				e.Position = *env.Error.Details.Position
-			}
-		}
+		e := c.apiError(resp.StatusCode, resp.Header, data)
 		retry := method == http.MethodGet && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable)
 		return retry, e
 	}
